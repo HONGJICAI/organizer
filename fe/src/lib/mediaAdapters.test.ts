@@ -228,5 +228,9 @@ describe('helpers', () => {
 		expect(errorMessage({ msg: 'x' })).toBe('x');
 		expect(errorMessage(new Error('boom'))).toBe('Request failed');
 		expect(errorMessage(undefined)).toBe('Request failed');
+		expect(errorMessage('<html>', new Response(null, { status: 504 }))).toBe(
+			'Request failed (HTTP 504)'
+		);
+		expect(errorMessage({ msg: 'x' }, new Response(null, { status: 400 }))).toBe('x');
 	});
 });

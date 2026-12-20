@@ -9,6 +9,11 @@ the zip a new comic to the next scan (its size and time don't match the
 original's), losing the favorite and progress; converting here updates the
 record's path instead, so its id, cover, progress and stats stay.
 
+Looking up what to convert (``plan``) reads the database only, never the
+disk: on a network share, listing the folders of a library with thousands of
+folder comics outlasts the proxy's request timeout. Records say what each
+comic was at the last scan; the job checks the disk before each conversion.
+
 Conversion runs as a "zip" job on the heavy-job queue (one comic at a time,
 each committed as it's done, cancellable between comics). The zip stores the
 files as they are, uncompressed: pages are already compressed images. It is
@@ -55,32 +60,6 @@ def destination(path: str) -> str:
     return root + ".zip" if ext.lower() == ".rar" else path + ".zip"
 
 
-class _Listings:
-    """What is in each folder, listed once.
-
-    A folder comic or RAR and the zip it becomes sit in the same folder, so
-    one listing answers both "is it still a folder / a file?" and "is the zip
-    name taken?". On a network share that is one request per folder instead of
-    two per comic, which for a library of thousands of folder comics is the
-    difference between seconds and the request timing out.
-    """
-
-    def __init__(self):
-        self._dirs: Dict[str, Optional[Dict[str, Tuple[bool, bool]]]] = {}
-
-    def entry(self, path: str) -> Optional[Tuple[bool, bool]]:
-        """``(is_dir, is_file)`` of ``path``, or None when it isn't there."""
-        parent, name = os.path.split(path)
-        if parent not in self._dirs:
-            try:
-                with os.scandir(parent) as it:
-                    self._dirs[parent] = {e.name: (e.is_dir(), e.is_file()) for e in it}
-            except OSError:
-                self._dirs[parent] = None
-        names = self._dirs[parent]
-        return names.get(name) if names is not None else None
-
-
 def _recorded(session: Session, paths: List[str]) -> set:
     """Which of ``paths`` a comic is recorded at, in a few queries."""
     found = set()
@@ -93,32 +72,25 @@ def _recorded(session: Session, paths: List[str]) -> set:
 
 def plan(session: Session, ids: Optional[List[int]] = None) -> List[ComicZipPlanItem]:
     """The folder comics and RARs (of ``ids``, or all) and what converting
-    each would do.
+    each would do, from the database alone.
 
-    Comic records don't say whether they are folders, so only paths without an
-    archive extension are checked on disk: the zips, almost all of a library,
-    cost nothing. Those are checked with one listing per folder (``_Listings``).
+    Scans import zips, RARs and folders only, so a path without an archive
+    extension is a folder comic. Whether each is still there, and whether its
+    zip name is free on disk, is left to the job (``run``).
     """
     query = select(ComicEntity.id, ComicEntity.name, ComicEntity.path, ComicEntity.page).where(
         col(ComicEntity.archived).is_(False), col(ComicEntity.missing).is_(False)
     )
     if ids is not None:
         query = query.where(col(ComicEntity.id).in_(ids))
-    listings = _Listings()
     items: List[ComicZipPlanItem] = []
     for id, name, path, pages in session.exec(query.order_by(ComicEntity.path)):
         ext = os.path.splitext(path)[1].lower()
         if ext == ".rar":
-            entry = listings.entry(os.path.normpath(path))
-            if entry is None or not entry[1]:
-                continue
             kind = "rar"
         elif ext in ARCHIVE_EXTS:
             continue
         else:
-            entry = listings.entry(os.path.normpath(path))
-            if entry is None or not entry[0]:
-                continue
             kind = "folder"
         items.append(ComicZipPlanItem(
             id=id, name=name, kind=kind, source=path, destination=destination(path), pages=pages, status="zip"
@@ -127,9 +99,7 @@ def plan(session: Session, ids: Optional[List[int]] = None) -> List[ComicZipPlan
     taken = set()
     for item in items:
         dest = item.destination
-        if listings.entry(dest) is not None:
-            item.status, item.reason = "conflict", "A file with this name is already there"
-        elif dest in recorded:
+        if dest in recorded:
             item.status, item.reason = "conflict", "Another comic is recorded at this path"
         elif dest in taken:
             # A folder "A" and a RAR "A.rar" side by side both make "A.zip".
@@ -278,6 +248,10 @@ def run(job: Job) -> None:
                 failures.append(f"{item.name}: {item.reason}")
                 continue
             try:
+                # Checked here, not in plan(): see the module docstring. A
+                # source that is gone fails in zip_folder / zip_rar.
+                if os.path.lexists(item.destination):
+                    raise ZipError("A file with this name is already there")
                 (zip_rar if item.kind == "rar" else zip_folder)(item.source, item.destination)
             except (OSError, ZipError, zipfile.BadZipFile) as e:
                 failures.append(f"{item.name}: {getattr(e, 'strerror', None) or e}")
