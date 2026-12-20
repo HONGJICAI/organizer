@@ -13,6 +13,7 @@
 	import { ErrorNotification, SuccessNotification } from '$lib/model.svelte';
 	import { addNotification } from '$lib/state.svelte';
 	import { refreshMediaFiles } from '$lib/mediaStore';
+	import { errorMessage } from '$lib/mediaAdapters';
 	import MediaSources from '$lib/components/MediaSources.svelte';
 	import {
 		Breadcrumb,
@@ -143,10 +144,14 @@
 
 	async function findFolderComics() {
 		findingZips = true;
-		const { data, error } = await ComicsService.comicZipPreview();
+		const { data, error, response } = await ComicsService.comicZipPreview();
 		findingZips = false;
 		if (error || !data) {
-			addNotification(new ErrorNotification({ subtitle: "Couldn't look up comics to convert" }));
+			addNotification(
+				new ErrorNotification({
+					subtitle: `Couldn't look up comics to convert: ${errorMessage(error, response)}`
+				})
+			);
 			return;
 		}
 		zipItems = data.items;
@@ -155,12 +160,16 @@
 	async function convertToZip(kind: ZipKind) {
 		confirmZip = null;
 		startingZip = true;
-		const { data, error } = await ComicsService.comicZipConvert({
+		const { data, error, response } = await ComicsService.comicZipConvert({
 			body: { ids: zipReady(kind).map((i) => i.id) }
 		});
 		startingZip = false;
 		if (error || !data) {
-			addNotification(new ErrorNotification({ subtitle: 'Failed to queue the conversion' }));
+			addNotification(
+				new ErrorNotification({
+					subtitle: `Failed to queue the conversion: ${errorMessage(error, response)}`
+				})
+			);
 			return;
 		}
 		addNotification(new SuccessNotification({ subtitle: data.message }));

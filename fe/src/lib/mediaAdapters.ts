@@ -51,11 +51,13 @@ export interface MediaAdapter {
 	convertToComic?(id: number): Promise<Outcome<string>>;
 }
 
-export function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown, response?: Response): string {
 	if (error && typeof error === 'object' && 'msg' in error && typeof error.msg === 'string') {
 		return error.msg;
 	}
-	return 'Request failed';
+	// A proxy's own error page, such as nginx's 504 for a request that ran too
+	// long, has no message: the status at least tells what happened.
+	return response ? `Request failed (HTTP ${response.status})` : 'Request failed';
 }
 
 type SdkResult<T> = Promise<{ data?: T; error?: unknown }>;

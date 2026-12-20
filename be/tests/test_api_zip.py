@@ -64,8 +64,6 @@ class TestPreview:
         add_zip(session, root, 2, "a/one.zip")
         add_folder(session, root, 3, "a/Gone", missing=True)
         add_folder(session, root, 4, "a/Deleted", archived=True)
-        # A record without a file, and one named like an archive, are skipped.
-        insert_comic(session, id=5, name="Nowhere", path=str(root / "Nowhere"))
         add_folder(session, root, 6, "a/Vol.1")
         r = client.get("/api/comics/zip")
         assert r.status_code == 200
@@ -84,57 +82,41 @@ class TestPreview:
 
     def test_conflicts(self, client, session, root):
         add_folder(session, root, 1, "Folder")
-        (root / "Folder.zip").write_bytes(b"x")
         add_folder(session, root, 2, "Other")
         insert_comic(session, id=3, name="Other.zip", path=str(root / "Other.zip"), missing=True)
         items = client.get("/api/comics/zip").json()["items"]
-        assert [(i["id"], i["reason"]) for i in items] == [
-            (1, "A file with this name is already there"),
-            (2, "Another comic is recorded at this path"),
+        assert [(i["id"], i["status"], i["reason"]) for i in items] == [
+            (1, "zip", None),
+            (2, "conflict", "Another comic is recorded at this path"),
         ]
-        assert {i["status"] for i in items} == {"conflict"}
 
-
-    def test_lists_each_folder_once(self, client, session, root, monkeypatch):
-        # Over a network share every stat is a round trip: one listing per
-        # folder answers both what each comic is and whether its zip name is
-        # taken. 950 folders also takes the recorded-path lookup past one
-        # query's parameter limit.
+    def test_never_touches_the_disk(self, client, session, root, monkeypatch):
+        # On a network share, listing the folders of thousands of folder
+        # comics outlasted the proxy's timeout: the lookup and the request
+        # queueing the job read the database only. 950 folders also take the
+        # recorded-path lookup past one query's parameter limit.
         for i in range(950):
-            folder = root / ("a" if i % 2 else "b") / f"F{i:04d}"
-            folder.mkdir(parents=True)
-            session.add(ComicEntity(id=i + 1, name=folder.name, path=str(folder), size=1,
+            path = root / ("a" if i % 2 else "b") / f"F{i:04d}"
+            session.add(ComicEntity(id=i + 1, name=path.name, path=str(path), size=1,
                                     updateTime=datetime.now(), page=1))
         session.add(ComicEntity(id=2000, name="F0949.zip", path=str(root / "a" / "F0949.zip"),
                                 size=1, updateTime=datetime.now(), page=1, missing=True))
         session.commit()
-        listed = []
-        real_scandir = zipper.os.scandir
 
-        def scandir(path):
-            listed.append(path)
-            return real_scandir(path)
+        def no_disk(*args, **kwargs):
+            raise AssertionError("disk access")
 
-        def no_stat(*args):
-            raise AssertionError("stat per comic")
-
-        monkeypatch.setattr(zipper.os, "scandir", scandir)
+        for name in ("scandir", "listdir", "stat", "lstat"):
+            monkeypatch.setattr(zipper.os, name, no_disk)
         for name in ("isdir", "isfile", "lexists", "exists"):
-            monkeypatch.setattr(zipper.os.path, name, no_stat)
+            monkeypatch.setattr(zipper.os.path, name, no_disk)
+        monkeypatch.setattr(zipper, "submit", lambda ids: (Job(1, "zip", {}), "started"))
         items = client.get("/api/comics/zip").json()["items"]
-        assert sorted(listed) == [str(root / "a"), str(root / "b")]
         assert len(items) == 950
         [taken] = [i for i in items if i["status"] == "conflict"]
         assert (taken["id"], taken["reason"]) == (950, "Another comic is recorded at this path")
-
-    def test_unreadable_folder_is_skipped(self, client, session, root, monkeypatch):
-        add_folder(session, root, 1, "a/Folder")
-
-        def scandir(path):
-            raise PermissionError(13, "Permission denied")
-
-        monkeypatch.setattr(zipper.os, "scandir", scandir)
-        assert client.get("/api/comics/zip").json()["items"] == []
+        r = client.post("/api/comics/zip", json={"ids": list(range(1, 951))})
+        assert r.json()["message"] == "Converting 950 comic(s)"
 
 
 class TestSubmit:
@@ -225,6 +207,16 @@ class TestRun:
         assert (root / "Fine.zip").is_file()
         session.expire_all()
         assert session.get(ComicEntity, 1).path == str(root / "Nested")
+
+    def test_gone_since_the_scan(self, client, session, root):
+        # The lookup goes by the records; the job finds what changed on disk.
+        insert_comic(session, id=1, name="Nowhere", path=str(root / "Nowhere"))
+        (root / "File").write_bytes(b"x")
+        insert_comic(session, id=2, name="File", path=str(root / "File"))
+        with pytest.raises(RuntimeError) as e:
+            run_job([1, 2])
+        assert str(e.value) == "Converted 0 of 2; File: Not a directory; Nowhere: No such file or directory"
+        assert sorted(os.listdir(root)) == ["File"]
 
     def test_bad_zip_is_removed(self, client, session, root, monkeypatch):
         add_folder(session, root, 1, "Folder")
@@ -372,8 +364,6 @@ class TestRar:
         add_rar(session, root, 1, "a/One.rar")
         add_rar(session, root, 2, "b/Same.RAR")
         add_folder(session, root, 3, "b/Same")
-        # A RAR record without its file isn't offered.
-        insert_comic(session, id=4, name="Gone.rar", path=str(root / "Gone.rar"))
         items = client.get("/api/comics/zip").json()["items"]
         assert [(i["id"], i["kind"], i["destination"], i["status"]) for i in items] == [
             (1, "rar", str(root / "a" / "One.zip"), "zip"),
@@ -451,6 +441,12 @@ class TestRar:
         monkeypatch.setattr(zipper, "_extract", extract)
         add_rar(session, root, 1, "One.rar")
         with pytest.raises(RuntimeError, match="Unsafe name in the archive: 001.jpg"):
+            run_job([1])
+
+    def test_gone_rar(self, client, session, root):
+        # The real RarFile: it fails opening the file, before any 7-Zip run.
+        insert_comic(session, id=1, name="Gone.rar", path=str(root / "Gone.rar"))
+        with pytest.raises(RuntimeError, match=r"^Converted 0 of 1; Gone.rar: No such file or directory$"):
             run_job([1])
 
     def test_rar_left_behind_is_a_warning(self, client, session, root, fake_rar, monkeypatch):
